@@ -1,0 +1,19 @@
+[project]
+name = "mcproto"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "pranav-ap", email = "pranavap96@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp[apps]>=4.2.10",
+]
+
+[project.scripts]
+mcproto = "mcproto:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
