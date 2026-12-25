@@ -1,11 +1,34 @@
 import random
 from collections import deque
 from enum import Enum
-
 from pydantic import BaseModel, Field
 
 rng = random.Random(42)
 
+
+# ==========================================
+# CONSTANTS
+# ==========================================
+
+class SimulationConstants:
+    TRANSPORT_COST_PER_TERRITORY = 1
+    MIN_GOLD_RESERVE = 50
+    
+    POPULATION_GROWTH_RATE = 1
+    POPULATION_DECLINE_RATE = 1
+    POPULATION_UPDATE_INTERVAL = 5
+
+    FOOD_PER_PERSON = 2
+    FOOD_RESERVE_PER_PERSON = 2
+
+    BASE_FOOD_PRICE = 1
+    MIN_FOOD_PRICE = 1
+    MAX_FOOD_PRICE = 10
+
+    FARM_UPGRADE_COST = {
+        2: 50,   # Cost to reach level 2
+        3: 100,  # Cost to reach level 3
+    }
 
 # ==========================================
 # ENUMS
@@ -15,33 +38,63 @@ class TileTerrain(Enum):
     GRASS = "grass"
 
 
-class Infrastructure(Enum):
-    FARM = "farm"
-
-
-class Resource(Enum):
-    FOOD = "food"
-
-
 # ==========================================
 # MODELS
 # ==========================================
 
+class TileBonus(BaseModel):
+    food: int = 0
+
+
+class Infrastructure(BaseModel):
+    level: int = 1
+
+
+class Farm(Infrastructure):
+    def get_production(self) -> int:
+        production_by_level = {
+            1: 5,
+            2: 7,
+            3: 9,
+        }
+
+        assert self.level in production_by_level 
+        
+        return production_by_level[self.level]
+
+    def upgrade(self) -> bool:
+        if self.level >= 3:
+            return False
+
+        self.level += 1
+        return True
+
 class Tile(BaseModel):
     terrain: TileTerrain = TileTerrain.GRASS
-    infrastructure: Infrastructure | None = None 
+    bonus: TileBonus = Field(default_factory=TileBonus)
+    infrastructure: Infrastructure | None = None
 
-    resource: Resource | None = None
-    production_per_turn: int = 0
+    def get_production(self) -> int:
+        production = self.bonus.food
+
+        if isinstance(self.infrastructure, Farm):
+            production += self.infrastructure.get_production()
+
+        return production
 
     def __str__(self):
-        infrastructure = f'{self.infrastructure.value}' if self.infrastructure else "no infra"
-        produces = f"{self.production_per_turn} {self.resource.value}" if self.resource else "nothing"
+        infrastructure = (
+            f"{type(self.infrastructure).__name__.lower()} "
+            f"(level {self.infrastructure.level})"
+            if self.infrastructure
+            else "no infra"
+        )
 
         return (
             f"Tile({self.terrain.value}, "
+            f"yield={self.bonus.food}, "
             f"{infrastructure}, "
-            f"produces= {produces})"
+            f"production={self.get_production()} food)"
         )
 
 
@@ -75,34 +128,14 @@ class Trade(BaseModel):
     seller_id: int
     buyer_id: int
 
-    resource: Resource
+    price_per_unit: int
     quantity: int
+    goods_cost: int
 
     distance: int
     transport_cost: int
     
-    price_per_unit: int
-    goods_cost: int
-    
     total_price: int
-
-
-# ==========================================
-# CONSTANTS
-# ==========================================
-
-class SimulationConstants:
-    TRANSPORT_COST_PER_TERRITORY = 1
-
-    POPULATION_GROWTH_RATE = 1
-    POPULATION_DECLINE_RATE = 1
-    POPULATION_UPDATE_INTERVAL = 5
-    
-    FOOD_PER_PERSON = 2
-    FOOD_RESERVE_PER_PERSON = 2
-    BASE_FOOD_PRICE = 1
-    MIN_FOOD_PRICE = 1
-    MAX_FOOD_PRICE = 10
 
 
 # ==========================================
@@ -111,9 +144,8 @@ class SimulationConstants:
 
 def get_food_production(territory: Territory) -> int:
     return sum(
-        tile.production_per_turn
+        tile.get_production()
         for tile in territory.tiles
-        if tile.resource == Resource.FOOD
     )
 
 
@@ -133,14 +165,9 @@ def get_food_reserve(territory: Territory) -> int:
 
 
 def get_food_surplus(territory: Territory) -> int:
-    protected_food = (
-        get_food_needed(territory)
-        + get_food_reserve(territory)
-    )
-
     return max(
         0,
-        territory.stockpile.food - protected_food,
+        territory.stockpile.food - get_food_reserve(territory),
     )
 
 
@@ -151,8 +178,20 @@ def get_food_shortage(territory: Territory) -> int:
     )
 
 
+def get_immediate_plus_reserve_shortage(territory: Territory) -> int:
+    target_food = (
+        get_food_needed(territory)
+        + get_food_reserve(territory)
+    )
+
+    return max(
+        0,
+        target_food - territory.stockpile.food,
+    )
+    
+
 # ==========================================
-# DISTANCE 
+# DISTANCE
 # ==========================================
 
 def get_territory_distance(
@@ -188,19 +227,26 @@ def get_territory_distance(
 # TRADING
 # ==========================================
 
-
 def get_trade_quantity(seller: Territory, buyer: Territory) -> int:
     return min(
         get_food_surplus(seller),
-        get_food_shortage(buyer),
+        get_immediate_plus_reserve_shortage(buyer),
     )
 
-def get_delivered_food_price(
+
+def get_transport_cost(distance: int) -> int:
+    return (
+        distance
+        * SimulationConstants.TRANSPORT_COST_PER_TERRITORY
+    )
+
+
+def get_final_food_price(
     territories: list[Territory],
     seller: Territory,
     buyer: Territory,
-    market_price: int,
-) -> int | None:
+    price_per_unit: int,
+) -> float | None:
     distance = get_territory_distance(
         territories,
         seller.id,
@@ -210,38 +256,91 @@ def get_delivered_food_price(
     if distance is None:
         return None
 
-    transport_cost = (
-        distance * SimulationConstants.TRANSPORT_COST_PER_TERRITORY
+    quantity = get_trade_quantity(seller, buyer)
+
+    if quantity <= 0:
+        return None
+
+    transport_cost = get_transport_cost(distance)
+
+    total_cost = (
+        quantity * price_per_unit
+        + transport_cost
     )
 
-    return market_price + transport_cost
+    return total_cost / quantity
+
 
 def get_food_price(territories: list[Territory]) -> int:
     total_surplus = sum(get_food_surplus(t) for t in territories)
-    total_shortage = sum(get_food_shortage(t) for t in territories)
+    total_shortage = sum(
+        get_immediate_plus_reserve_shortage(t)
+        for t in territories
+    )
 
     base_price = SimulationConstants.BASE_FOOD_PRICE
 
-    if total_surplus == 0:
-        # No surplus available for trade
-        # This prevents division by zero in else 
-        price = SimulationConstants.MAX_FOOD_PRICE
-    else:
-        # More shortage relative to surplus means a higher price 
-        price = round(base_price * total_shortage / total_surplus)
+    scarcity_ratio = total_shortage / max(1, total_surplus)
+
+    price = round(base_price * (1 + scarcity_ratio))
 
     return max(
         SimulationConstants.MIN_FOOD_PRICE,
         min(price, SimulationConstants.MAX_FOOD_PRICE),
     )
 
-    
-def get_transport_cost(quantity: int, distance: int) -> int:
-    return (
-        quantity
-        * distance
-        * SimulationConstants.TRANSPORT_COST_PER_TERRITORY
-    )
+
+def upgrade_farm(territory: Territory, farm: Farm) -> bool:
+    next_level = farm.level + 1
+
+    upgrade_cost = SimulationConstants.FARM_UPGRADE_COST.get(next_level)
+
+    if upgrade_cost is None:
+        return False
+
+    if territory.gold < upgrade_cost:
+        return False
+
+    if not farm.upgrade():
+        return False
+
+    territory.gold -= upgrade_cost
+    return True
+
+def get_upgradable_farms(territory: Territory) -> list[Farm]:
+    return [
+        tile.infrastructure
+        for tile in territory.tiles
+        if isinstance(tile.infrastructure, Farm)
+        and tile.infrastructure.level < 3
+    ]
+
+
+def decide_farm_upgrade(territory: Territory) -> bool:
+    if territory.stockpile.food < (
+        get_food_needed(territory) + get_food_reserve(territory)
+    ):
+        return False
+
+    if territory.gold < (
+        SimulationConstants.MIN_GOLD_RESERVE
+        + min(SimulationConstants.FARM_UPGRADE_COST.values())
+    ):
+        return False
+
+    farms = get_upgradable_farms(territory)
+
+    if not farms:
+        return False
+
+    farms.sort(key=lambda farm: farm.level)
+
+    for farm in farms:
+        if upgrade_farm(territory, farm):
+            return True
+
+    return False
+
 
 
 def execute_food_trade(
@@ -249,8 +348,12 @@ def execute_food_trade(
     seller: Territory,
     buyer: Territory,
     price_per_unit: int,
+    max_quantity: int,
 ) -> Trade | None:
-    quantity = get_trade_quantity(seller, buyer)
+    quantity = min(
+        max_quantity,
+        get_immediate_plus_reserve_shortage(buyer),
+    )
 
     if quantity <= 0:
         return None
@@ -263,16 +366,13 @@ def execute_food_trade(
 
     if distance is None:
         return None
- 
-    # Total cost per unit, including transportation 
-    unit_transport_cost = (
-        distance * SimulationConstants.TRANSPORT_COST_PER_TERRITORY
+
+    transport_cost = get_transport_cost(distance)
+
+    affordable_quantity = max(
+        0,
+        (buyer.gold - transport_cost) // price_per_unit,
     )
-
-    unit_total_cost = price_per_unit + unit_transport_cost
-
-    # Limit quantity by what the buyer can afford.
-    affordable_quantity = buyer.gold // unit_total_cost
 
     quantity = min(quantity, affordable_quantity)
 
@@ -280,12 +380,6 @@ def execute_food_trade(
         return None
 
     goods_cost = quantity * price_per_unit
-
-    transport_cost = get_transport_cost(
-        quantity,
-        distance,
-    )
-
     total_price = goods_cost + transport_cost
 
     seller.stockpile.food -= quantity
@@ -297,7 +391,6 @@ def execute_food_trade(
     return Trade(
         seller_id=seller.id,
         buyer_id=buyer.id,
-        resource=Resource.FOOD,
         quantity=quantity,
         distance=distance,
         price_per_unit=price_per_unit,
@@ -309,9 +402,17 @@ def execute_food_trade(
 
 def simulate_market(territories: list[Territory]) -> list[Trade]:
     trades = []
-    market_price = get_food_price(territories)
+    price_per_unit = get_food_price(territories)
 
-    buyers = territories.copy() 
+    # Snapshot the sellable food at the start of the market.
+    seller_food_remaining = {
+        territory.id: get_food_surplus(territory)
+        for territory in territories
+    }
+
+    print("SELLABLE FOOD AT MARKET START:", seller_food_remaining)
+
+    buyers = territories.copy()
     rng.shuffle(buyers)
 
     for buyer in buyers:
@@ -320,39 +421,54 @@ def simulate_market(territories: list[Territory]) -> list[Trade]:
             if seller.id != buyer.id
         ]
 
-        sellers.sort(
-            key=lambda seller: get_delivered_food_price(
+        def seller_sort_key(seller: Territory) -> float:
+            delivered_price = get_final_food_price(
                 territories,
                 seller,
                 buyer,
-                market_price,
-            ) or float("inf")
-        )
-        
-        for seller in sellers: 
-            if get_food_shortage(buyer) <= 0:
+                price_per_unit,
+            )
+
+            if delivered_price is None:
+                return float("inf")
+
+            return delivered_price
+
+        sellers.sort(key=seller_sort_key)
+
+        for seller in sellers:
+            if get_immediate_plus_reserve_shortage(buyer) <= 0:
                 break
 
-            if get_food_surplus(seller) <= 0:
+            remaining = seller_food_remaining[seller.id]
+
+            if remaining <= 0:
                 continue
+
+            print(
+                f"Buyer {buyer.id}, Seller {seller.id}, "
+                f"Snapshot remaining: {remaining}"
+            )
 
             trade = execute_food_trade(
                 territories,
                 seller,
                 buyer,
-                market_price,
+                price_per_unit,
+                remaining,
             )
 
             if trade is not None:
                 trades.append(trade)
+                seller_food_remaining[seller.id] -= trade.quantity
 
     return trades
+
 
 
 # ==========================================
 # SIMULATION
 # ==========================================
-
 
 def grow_population(territory: Territory) -> None:
     if get_food_shortage(territory) == 0:
@@ -365,8 +481,8 @@ def decline_population(territory: Territory) -> None:
             0,
             territory.pops - SimulationConstants.POPULATION_DECLINE_RATE,
         )
-        
-        
+
+
 def produce_food(territory: Territory) -> None:
     territory.stockpile.food += get_food_production(territory)
 
@@ -387,6 +503,19 @@ def simulate_turn(
     for territory in territories:
         produce_food(territory)
 
+    total_production = sum(
+        get_food_production(t)
+        for t in territories
+    )
+
+    total_consumption = sum(
+        get_food_needed(t)
+        for t in territories
+    )
+
+    print(f"Production: {total_production}")
+    print(f"Consumption: {total_consumption}")
+
     trades = simulate_market(territories)
 
     for territory in territories:
@@ -399,6 +528,9 @@ def simulate_turn(
             else:
                 grow_population(territory)
 
+    for territory in territories:
+        decide_farm_upgrade(territory)
+    
     return trades
 
 
@@ -406,34 +538,59 @@ def simulate_turn(
 # WORLD CREATION
 # ==========================================
 
-def create_world() -> list[Territory]:
-    return [
-        Territory(
-            id=1,
-            pops=10,
-            connections=[2],
-            tiles=[
-                Tile(resource=Resource.FOOD, production_per_turn=30)
-            ],
-        ),
-        Territory(
-            id=2,
-            pops=5,
-            connections=[1, 3],
-            tiles=[
-                Tile(resource=Resource.FOOD, production_per_turn=2)
-            ],
-        ),
-        Territory(
-            id=3,
-            pops=3,
-            connections=[2],
-        ),
-    ]
 
+def create_world(
+    num_farms: int,
+    num_territories: int,
+) -> list[Territory]:
+
+    if num_farms < 0 or num_territories <= 0:
+        raise ValueError("Invalid number of farms or territories")
+
+    territories = []
+
+    farms_per_territory, extra_farms = divmod(
+        num_farms,
+        num_territories,
+    )
+
+    for i in range(num_territories):
+        farm_count = farms_per_territory
+
+        if i < extra_farms:
+            farm_count += 1
+
+        tiles = [
+            Tile(infrastructure=Farm())
+            for _ in range(farm_count)
+        ]
+
+        production = sum(tile.get_production() for tile in tiles)
+
+        population = production // SimulationConstants.FOOD_PER_PERSON
+
+        connections = []
+
+        if num_territories > 1:
+            connections = [
+                (i - 1) % num_territories + 1,
+                (i + 1) % num_territories + 1,
+            ]
+            connections = list(set(connections))
+
+        territories.append(
+            Territory(
+                id=i + 1,
+                pops=population,
+                tiles=tiles,
+                connections=connections,
+            )
+        )
+
+    return territories
 
 # ==========================================
-# DEBUG  
+# DEBUG
 # ==========================================
 
 def print_market_summary(territories: list[Territory]) -> None:
@@ -453,9 +610,12 @@ def print_market_summary(territories: list[Territory]) -> None:
 # ==========================================
 
 def main():
-    territories = create_world()
+    territories = create_world(
+        num_farms=6,
+        num_territories=4,
+    )
 
-    MAX_TURNS = 10
+    MAX_TURNS = 5
 
     for turn in range(1, MAX_TURNS + 1):
         trades = simulate_turn(territories, turn)
@@ -464,6 +624,9 @@ def main():
 
         for territory in territories:
             print(territory)
+
+            for tile in territory.tiles:
+                print(f"  {tile}")
 
         print("\n--- Trades ---")
 
